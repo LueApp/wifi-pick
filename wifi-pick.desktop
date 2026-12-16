@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi Pick
+Comment=Compare download speed on nearby access points and connect to the fastest
+Exec=wifi-pick menu
+Icon=network-wireless
+Terminal=true
+Categories=Network;
+Keywords=WiFi;Speed;Channel;Wireless;Access point;
