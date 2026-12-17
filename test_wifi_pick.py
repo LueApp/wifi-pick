@@ -209,6 +209,62 @@ class WiFiTests(unittest.TestCase):
         self.assertNotIn(B, self.downloads)
         self.assertEqual(self.active, A)
 
+    def simulate_missing_ap(self, *, failures=1, refresh=None, detail="."):
+        self.rescans = 0
+        self.attempts = 0
+
+        def adapter(*cmd, timeout=None):
+            if cmd[-2:] == ("ap", B) and "up" in cmd:
+                self.attempts += 1
+                if self.attempts <= failures:
+                    msg = "Error: device 'wlan0' not compatible with connection 'Wi:Fi'"
+                    return subprocess.CompletedProcess(cmd, 4, "", msg + detail)
+            result = self.fake_run(*cmd, timeout=timeout)
+            if cmd[-2:] == ("--rescan", "yes"):
+                self.rescans += 1
+                if refresh:
+                    result.stdout = refresh(result.stdout)
+            return result
+
+        self.enterContext(patch.object(wp, "run", adapter))
+
+    def test_expired_scan_retries_same_radio_once(self):
+        self.simulate_missing_ap()
+        self.cli("best", "--top", "2")
+        self.assertEqual((self.rescans, self.attempts), (1, 2))
+        self.assertEqual(self.downloads, [A, B])
+        self.assertEqual(self.active, B)
+
+    def test_missing_ap_is_skipped_without_substitution(self):
+        self.simulate_missing_ap(refresh=lambda data: data.replace(B, GUEST))
+        out = self.cli("test")
+        self.assertIn("no longer visible", out)
+        self.assertEqual((self.rescans, self.attempts), (1, 1))
+        self.assertEqual(self.downloads, [A, C, D])
+        self.assertEqual(self.active, A)
+
+    def test_retry_is_bounded(self):
+        self.simulate_missing_ap(failures=5)
+        self.cli("test")
+        self.assertEqual((self.rescans, self.attempts), (1, 2))
+        self.assertNotIn(B, self.downloads)
+
+    def test_real_compatibility_reason_is_left_alone(self):
+        self.simulate_missing_ap(detail=": mismatching interface name")
+        out = self.cli("test")
+        self.assertIn("mismatching interface name", out)
+        self.assertEqual((self.rescans, self.attempts), (0, 1))
+
+    def test_external_switch_during_refresh_cancels_retry(self):
+        def switch(data):
+            self.profile = "another-profile"
+            return data
+        self.simulate_missing_ap(refresh=switch)
+        with self.assertRaisesRegex(wp.Error, "profile changed"):
+            self.cli("test")
+        self.assertEqual((self.rescans, self.attempts), (1, 1))
+        self.assertFalse(self.joins or self.pin_changes)
+
     def test_failed_direct_selection_rolls_back(self):
         self.failed_aps.add(B)
         with self.assertRaisesRegex(wp.Error, "join failed"):
@@ -381,6 +437,40 @@ class WiFiTests(unittest.TestCase):
             self.cli("save", "--top", "2")
         self.assertFalse(self.created or wp.read_preferences())
         self.assertEqual(self.active, A)
+
+    def test_save_with_missing_radio_and_reversed_finalists(self):
+        radios = {A: (52, 5260, 61), B: (157, 5785, 55), C: (36, 5180, 49), D: (149, 5745, 45)}
+        samples = {A: [(1.68, 30)], C: [(8.70, 27.8), (0.96, 5.7)],
+                   D: [(7.21, 6.3), (5.72, 1067)]}
+        self.ignore.update([C, D])
+        self.simulate_missing_ap(refresh=lambda data: data.replace(B, ""))
+        adapter = wp.run
+
+        def replay(*cmd, timeout=None):
+            if cmd[0] == "ping":
+                _, avg = samples[self.active][0]
+                stats = f"6 received, 0% packet loss\nrtt min/avg/max/mdev = 1/{avg}/1200/20 ms"
+                return subprocess.CompletedProcess(cmd, 0, stats, "")
+            if cmd[0] == "curl":
+                speed, _ = samples[self.active].pop(0)
+                if speed < 5:
+                    self.transfer[self.active] = (28, f"200 {int(speed * 1_000_000)} 8")
+                else:
+                    self.transfer[self.active] = (0, f"200 5000000 {40 / speed}")
+            result = adapter(*cmd, timeout=timeout)
+            if "list" in cmd and "wifi" in cmd:
+                result.stdout = "\n".join(
+                    f"{'*' if mac == self.active else ' '}:{mac}:{ch}:{freq} MHz:{sig}:Wi:Fi"
+                    for mac, (ch, freq, sig) in radios.items() if mac in result.stdout)
+            return result
+
+        with patch.object(wp, "run", replay), self.assertRaisesRegex(wp.Error, "ch +36.*ch +149"):
+            self.cli(answers=["S"])
+        self.assertEqual((self.rescans, self.attempts), (1, 1))
+        self.assertEqual(self.downloads, [A, C, D, C, D])
+        self.assertIn("1067.0", self.out.getvalue())
+        self.assertEqual((self.profile, self.active), (BASE, A))
+        self.assertFalse(self.created or wp.read_preferences())
 
     def test_missing_confirmation_does_not_persist(self):
         def interrupt_runner_up():

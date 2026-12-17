@@ -84,20 +84,24 @@ def device():
     return active[0]
 
 
-def scan(iface, rescan):
+def scan_rows(iface, rescan):
     # SSID comes last so a colon or backslash in the name is preserved.
     lines = nm("-f", "IN-USE,BSSID,CHAN,FREQ,SIGNAL,SSID", "device", "wifi",
                "list", "ifname", iface, "--rescan", rescan).splitlines()
-    networks = {}
-    current = None
     for line in lines:
         match = re.fullmatch(rf"([ *]?):({MAC}):(\d+):(\d+) MHz:(\d+):(.*)", line)
         if not match:
             continue
         active, mac, channel, freq, strength, name = match.groups()
-        ap = AP(mac.upper(), int(channel), int(freq), int(strength))
+        yield active == "*", name, AP(mac.upper(), int(channel), int(freq), int(strength))
+
+
+def scan(iface, rescan):
+    networks = {}
+    current = None
+    for active, name, ap in scan_rows(iface, rescan):
         networks.setdefault(name, {})[ap.bssid] = ap
-        if active == "*":
+        if active:
             current, ssid = ap, name
     if not current or not ssid:
         raise Error("No active named Wi-Fi access point found. Check the connection.")
@@ -128,6 +132,30 @@ def check_profile(iface, uuid):
         raise Error("The active profile changed. Leaving the new connection alone.")
 
 
+def activate_ap(iface, expected, target, ap):
+    args = ("-w", "17", "connection", "up", "uuid", target, "ifname", iface, "ap", ap.bssid)
+    try:
+        nm(*args)
+    except Error as exc:
+        # nmcli also emits this generic error if an AP left its scan cache.
+        # Detailed incompatibility errors include a reason after the name.
+        prefix = f"Error: device '{iface}' not compatible with connection "
+        message = str(exc).removesuffix(".")
+        if not message.startswith(prefix) or message != f"{prefix}'{setting(target, 'connection.id')}'":
+            raise
+        check_profile(iface, expected)
+        print(f"  Could not select {ap.bssid}. Refreshing the AP list once...", flush=True)
+        ssid = setting(target, "802-11-wireless.ssid")
+        fresh = next((row for _, name, row in scan_rows(iface, "yes")
+                      if name == ssid and row.bssid == ap.bssid), None)
+        check_profile(iface, expected)
+        if fresh is None:
+            raise Error(f"{ap.bssid} is no longer visible on this network.") from exc
+        if fresh.mhz != ap.mhz:
+            raise Error(f"AP moved to channel {fresh.channel}. Run a fresh comparison.") from exc
+        nm(*args)
+
+
 def retry_on_ap(iface, uuid, ap):
     # Some supplicants associate to a stronger AP despite the 'ap' request.
     # Restrict only this activation, removing the in-memory setting right away.
@@ -137,7 +165,7 @@ def retry_on_ap(iface, uuid, ap):
         raise Error("Profile now has an AP restriction. Leaving it alone.")
     try:
         nm("connection", "modify", "--temporary", "uuid", uuid, prop, ap.bssid)
-        nm("-w", "17", "connection", "up", "uuid", uuid, "ifname", iface, "ap", ap.bssid)
+        activate_ap(iface, uuid, uuid, ap)
     finally:
         try:
             if nm("-g", prop, "connection", "show", "uuid", uuid).upper() == ap.bssid:
@@ -151,7 +179,7 @@ def retry_on_ap(iface, uuid, ap):
 def join(iface, uuid, ap):
     check_profile(iface, uuid)
     if linked(iface) != ap.bssid or profile(iface) != uuid:
-        nm("-w", "17", "connection", "up", "uuid", uuid, "ifname", iface, "ap", ap.bssid)
+        activate_ap(iface, uuid, uuid, ap)
         time.sleep(0.7)
         if linked(iface) != ap.bssid:
             print("  Wi-Fi chose another AP. Retrying with a temporary restriction...", flush=True)
@@ -252,8 +280,10 @@ def resolve_profiles(active, ssid, saving):
 
 def activate(iface, expected, target, ap=None):
     check_profile(iface, expected)
-    args = ("ap", ap.bssid) if ap else ()
-    nm("-w", "17", "connection", "up", "uuid", target, "ifname", iface, *args)
+    if ap:
+        activate_ap(iface, expected, target, ap)
+    else:
+        nm("-w", "17", "connection", "up", "uuid", target, "ifname", iface)
     time.sleep(0.7)
     actual = linked(iface)
     if profile(iface) != target or not actual or (ap and actual != ap.bssid):
@@ -452,8 +482,12 @@ def choose_target(iface, uuid, aps, url, mode):
         if mode == "save":
             print("Retesting the two fastest APs before saving...")
             final = run_round(iface, uuid, [r.ap for r in valid[:2]], url)
-            if len(final) != 2 or final[0].ap != winner:
-                raise Error("No consistent winner across both tests. Preference unchanged.")
+            if len(final) != 2:
+                raise Error("No consistent winner. One finalist could not be retested. "
+                            "Preference unchanged.")
+            if final[0].ap != winner:
+                raise Error(f"No consistent winner. {winner.label()} won the first round, "
+                            f"but {final[0].ap.label()} won the retest. Preference unchanged.")
         return winner
     key = input("B to join this AP, row number to pick, Enter to return > ").strip().lower()
     if key == "b":

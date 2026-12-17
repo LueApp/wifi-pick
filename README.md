@@ -87,6 +87,8 @@ The tool asks [NetworkManager](https://networkmanager.dev/docs/api/latest/nmcli.
 
 If the laptop roams during a comparison, Wi-Fi Pick discards the interrupted measurement. It reconnects to the intended access point with the same temporary restriction and repeats both the ping and the download once. If the retry also roams, the tool skips that access point. **C** and other single-access-point checks never request a reconnection. If you switch to a different network profile, the comparison stops.
 
+If NetworkManager gives a generic device compatibility error while selecting an access point, its scan list may have changed. Wi-Fi Pick refreshes the list once and retries only if the same radio is still visible on the same network and frequency. A missing radio gets no speed result. If different radios win the first round and the retest, **S** keeps your previous preference and reports both winners.
+
 If you cancel a comparison with Ctrl+C, the tool tries to restore the original access point. Closing the terminal forcefully, losing signal, or the original radio disappearing can prevent recovery. In that case reconnect from the normal Wi-Fi menu. A profile locked to a BSSID outside Wi-Fi Pick is left alone.
 
 ## Tests
