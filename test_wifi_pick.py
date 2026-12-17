@@ -15,13 +15,16 @@ class WiFiTests(unittest.TestCase):
         self.active = A
         self.profile = "my-profile"
         self.pin = ""
+        self.pin_changes = []
         self.joins = []
         self.downloads = []
+        self.pings = []
         self.failed_aps = set()
         self.ignore = set()
         self.transfer = {A: (0, "200 5000000 4"), B: (0, "200 5000000 1"),
                          C: (28, "200 100000 8"), D: (28, "000 0 8")}
         self.on_download = lambda: None
+        self.on_ping = lambda: None
         self.out = io.StringIO()
         self.enterContext(redirect_stdout(self.out))
         self.enterContext(patch.object(wp, "run", self.fake_run))
@@ -50,6 +53,7 @@ class WiFiTests(unittest.TestCase):
             elif args[:-1] == ("connection", "modify", "--temporary", "uuid",
                                 "my-profile", "802-11-wireless.bssid"):
                 self.pin = args[-1]
+                self.pin_changes.append(self.pin)
                 out = ""
             elif args[:-1] == ("-w", "17", "connection", "up", "uuid", "my-profile",
                                 "ifname", "wlan0", "ap"):
@@ -66,6 +70,8 @@ class WiFiTests(unittest.TestCase):
             out = f"Connected to {self.active.lower()} (on wlan0)"
         elif cmd[0] == "ping":
             self.assertEqual(cmd[-1], "192.0.2.1")
+            self.pings.append(self.active)
+            self.on_ping()
             out = "6 received, 0% packet loss\nrtt min/avg/max/mdev = 1.50/3.70/6.20/1.01 ms"
         elif cmd[0] == "curl":
             self.assertIn("if!wlan0", cmd)
@@ -198,6 +204,71 @@ class WiFiTests(unittest.TestCase):
             self.cli("current")
         self.assertIn("discarded", self.out.getvalue())
         self.assertFalse(self.joins)
+        self.assertFalse(self.pin_changes)
+
+    def test_menu_best_retests_first_ap_after_roam_and_ignores_mixed_speed(self):
+        self.transfer[A] = (0, "200 5000000 0.1")
+
+        def roam_once():
+            if len(self.downloads) == 1:
+                self.active = B
+                self.transfer[A] = (0, "200 5000000 4")
+
+        self.on_download = roam_once
+        out = self.cli(answers=["B"])
+        self.assertEqual(self.pings, [A, A, B, C, D])
+        self.assertEqual(self.downloads, [A, A, B, C, D])
+        self.assertEqual(self.pin_changes, [A, ""])
+        self.assertIn("10.00 Mbps", out)
+        self.assertNotIn("400.00", out)
+        self.assertEqual(self.active, B)
+
+    def test_retry_after_roam_during_ping_on_second_ap(self):
+        def roam_once():
+            if self.pings == [A, B]:
+                self.active = C
+
+        self.on_ping = roam_once
+        self.cli("best", "--top", "2")
+        self.assertEqual(self.pings, [A, B, B])
+        self.assertEqual(self.downloads, [A, B])
+        self.assertEqual(self.pin_changes, [B, ""])
+        self.assertEqual(self.active, B)
+
+    def test_second_roam_skips_ap_and_continues(self):
+        def roam_off_first():
+            if self.active == A:
+                self.active = B
+
+        self.on_download = roam_off_first
+        out = self.cli("test", "--top", "3")
+        self.assertEqual(self.downloads, [A, A, B, C])
+        self.assertEqual(self.pin_changes, [A, ""])
+        self.assertIn("discarded", out)
+        self.assertEqual(self.active, A)
+
+    def test_interrupted_first_measurement_retry_restores_original(self):
+        def roam_then_cancel():
+            self.active = B
+            if len(self.downloads) == 2:
+                raise KeyboardInterrupt
+
+        self.on_download = roam_then_cancel
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli("best")
+        self.assertEqual(self.pin_changes, [A, ""])
+        self.assertEqual(self.active, A)
+
+    def test_profile_change_on_first_download_never_retries(self):
+        def change_network():
+            self.active = GUEST
+            self.profile = "other-profile"
+
+        self.on_download = change_network
+        with self.assertRaisesRegex(wp.Error, "profile changed"):
+            self.cli("best")
+        self.assertFalse(self.joins or self.pin_changes)
+        self.assertEqual(self.active, GUEST)
 
     def test_external_profile_change_is_respected(self):
         def external():

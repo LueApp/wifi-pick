@@ -27,6 +27,10 @@ class ResetError(Error):
     """Stop the comparison if the temporary setting could not be cleared."""
 
 
+class Roamed(Error):
+    """The same Wi-Fi profile moved to a different access point."""
+
+
 @dataclass(frozen=True)
 class AP:
     bssid: str
@@ -129,7 +133,6 @@ def retry_on_ap(iface, uuid, ap):
     check_profile(iface, uuid)
     if nm("-g", prop, "connection", "show", "uuid", uuid):
         raise Error("Profile now has an AP restriction. Leaving it alone.")
-    print("  Wi-Fi chose another AP. Retrying with a temporary restriction...", flush=True)
     try:
         nm("connection", "modify", "--temporary", "uuid", uuid, prop, ap.bssid)
         nm("-w", "17", "connection", "up", "uuid", uuid, "ifname", iface, "ap", ap.bssid)
@@ -149,6 +152,7 @@ def join(iface, uuid, ap):
         nm("-w", "17", "connection", "up", "uuid", uuid, "ifname", iface, "ap", ap.bssid)
         time.sleep(0.7)
         if linked(iface) != ap.bssid:
+            print("  Wi-Fi chose another AP. Retrying with a temporary restriction...", flush=True)
             retry_on_ap(iface, uuid, ap)
     actual = linked(iface)
     if actual != ap.bssid or profile(iface) != uuid:
@@ -204,16 +208,23 @@ def download(iface, url, result):
             result.note = "partial (8s limit)"
 
 
+def verify_sample(iface, uuid, ap, phase):
+    actual = linked(iface)
+    if profile(iface) != uuid:
+        raise Error(f"Wi-Fi profile changed {phase}. Sample discarded.")
+    if not actual:
+        raise Error(f"Wi-Fi disconnected {phase}. Sample discarded.")
+    if actual != ap.bssid:
+        raise Roamed(f"Roamed to {actual} {phase}. Sample discarded.")
+
+
 def measure(iface, uuid, ap, url):
     result = Result(ap)
-    if linked(iface) != ap.bssid or profile(iface) != uuid:
-        raise Error("Wi-Fi changed before the test. Scan again.")
+    verify_sample(iface, uuid, ap, "before the test")
     gateway_probe(iface, result)
-    if linked(iface) != ap.bssid:
-        raise Error("Wi-Fi changed during the ping. Sample discarded.")
+    verify_sample(iface, uuid, ap, "during the ping")
     download(iface, url, result)
-    if linked(iface) != ap.bssid or profile(iface) != uuid:
-        raise Error("Wi-Fi changed during the test. Sample discarded.")
+    verify_sample(iface, uuid, ap, "during the download")
     return result
 
 
@@ -264,7 +275,15 @@ def compare(iface, uuid, aps, url, mode, target):
                     if i > 1:
                         revert = True
                         join(iface, uuid, ap)
-                    result = measure(iface, uuid, ap, url)
+                    try:
+                        result = measure(iface, uuid, ap, url)
+                    except Roamed as exc:
+                        if len(aps) == 1:
+                            raise  # Current-only checks must never reconnect.
+                        print(f"  {exc} Retrying {ap.label()} once...", flush=True)
+                        revert = True
+                        retry_on_ap(iface, uuid, ap)
+                        result = measure(iface, uuid, ap, url)
                 except ResetError:
                     raise
                 except Error as exc:
@@ -321,7 +340,7 @@ def main():
     group.add_argument("--all", action="store_true", help="test all APs on this Wi-Fi")
     parser.add_argument("--interface", help="Wi-Fi adapter to use")
     parser.add_argument("--url", default=DEFAULT_URL,
-                        help="HTTP(S) test file, up to 5 MB per AP (default speed.cloudflare.com)")
+                       help="HTTP(S) test file, up to 5 MB per attempt (default speed.cloudflare.com)")
     args = parser.parse_args()
     if (args.action == "connect") != bool(args.bssid):
         parser.error("only 'connect' takes a BSSID, e.g. wifi-pick connect AA:BB:CC:DD:EE:FF")
@@ -348,7 +367,7 @@ def main():
     if mode == "list":
         return
     if mode != "connect":
-        print(f"Direct download from {url.hostname}, up to 5 MB per AP.")
+        print(f"Direct download from {url.hostname}, up to 5 MB per attempt.")
     target = None
     if mode == "menu":
         mode, target = menu(aps, count)
