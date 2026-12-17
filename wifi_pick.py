@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+import json
 import os
 import re
 import shutil
@@ -10,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid as uuidlib
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -173,6 +175,146 @@ def restore(iface, uuid, original):
     print(f"Back on {original.label()}.")
 
 
+def preference_file():
+    directory = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return directory / "wifi-pick" / "profiles.json"
+
+
+def read_preferences():
+    try:
+        pairs = json.loads(preference_file().read_text())
+    except FileNotFoundError:
+        return {}
+    if (not isinstance(pairs, dict) or
+            not all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", v)
+                    for v in (*pairs.keys(), *pairs.values())) or
+            set(pairs).intersection(pairs.values()) or len(set(pairs.values())) != len(pairs)):
+        raise Error("Invalid Wi-Fi Pick profile records. Check the state file.")
+    return pairs
+
+
+def write_preferences(pairs):
+    path = preference_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w") as stream:
+        json.dump(pairs, stream, indent=2)
+    tmp.replace(path)
+
+
+def setting(uuid, field):
+    return nm("-g", field, "connection", "show", "uuid", uuid)
+
+
+def inventory():
+    profiles = nm("-f", "UUID,NAME", "connection", "show")
+    return dict(row.split(":", 1) for row in profiles.splitlines() if ":" in row)
+
+
+@dataclass
+class Profiles:
+    base: str
+    name: str
+    preferred: str | None
+    priority: int
+
+
+def resolve_profiles(active, ssid, saving):
+    # Only touch a preferred profile if both its UUID and network match.
+    pairs = read_preferences()
+    base = next((key for key, value in pairs.items() if value == active), active)
+    previous = pairs.get(base)
+    if setting(base, "802-11-wireless.bssid"):
+        raise Error("This Wi-Fi profile already has an AP lock. No changes made.")
+    if not saving and not previous:
+        return Profiles(base, "", None, 0)
+    names = inventory()
+    if base not in names or setting(base, "802-11-wireless.ssid") != ssid:
+        raise Error("Cannot identify the original Wi-Fi profile. No changes made.")
+    name = names[base] + "-Best"
+    if previous not in names:
+        previous = None
+    if previous and (names[previous] != name or
+                     setting(previous, "802-11-wireless.ssid") != ssid or
+                     not setting(previous, "802-11-wireless.bssid")):
+        raise Error("The saved profile was modified outside Wi-Fi Pick. Check Wi-Fi settings.")
+    if saving:
+        if any(n == name and key != previous for key, n in names.items()):
+            raise Error(f"Another profile already uses {name!r}. Leaving it untouched.")
+        if setting(base, "connection.autoconnect") != "yes":
+            raise Error("Enable autoconnect on the original profile to keep a fallback.")
+        priority = int(setting(base, "connection.autoconnect-priority"))
+        if priority >= 999:
+            raise Error("The original profile already has the highest autoconnect priority.")
+        return Profiles(base, name, previous, min(999, priority + 10))
+    return Profiles(base, name, previous, 0)
+
+
+def activate(iface, expected, target, ap=None):
+    check_profile(iface, expected)
+    args = ("ap", ap.bssid) if ap else ()
+    nm("-w", "17", "connection", "up", "uuid", target, "ifname", iface, *args)
+    time.sleep(0.7)
+    actual = linked(iface)
+    if profile(iface) != target or not actual or (ap and actual != ap.bssid):
+        raise Error("NetworkManager did not activate the requested Wi-Fi profile and AP.")
+
+
+def save_preference(iface, profiles, ap):
+    # Stage a new clone in memory. NetworkManager handles any credentials.
+    # Keep the old preference until the replacement has actually connected.
+    base, previous = profiles.base, profiles.preferred
+    pairs = read_preferences()
+    if resolve_profiles(base, setting(base, "802-11-wireless.ssid"), True) != profiles:
+        raise Error("Wi-Fi settings changed during the test. No preference saved.")
+    check_profile(iface, base)
+    staging = "wifi-pick-" + uuidlib.uuid4().hex
+    new = None
+    try:
+        nm("connection", "clone", "--temporary", "uuid", base, staging)
+        candidate = nm("-g", "connection.uuid", "connection", "show", "id", staging)
+        if candidate in (base, previous) or str(uuidlib.UUID(candidate)) != candidate:
+            raise Error("Cannot identify the new Wi-Fi profile.")
+        new = candidate
+        nm("connection", "modify", "--temporary", "uuid", new,
+           "connection.autoconnect", "no", "802-11-wireless.band", "",
+           "802-11-wireless.channel", "", "802-11-wireless.bssid", ap.bssid)
+        activate(iface, base, new, ap)
+        nm("connection", "modify", "uuid", new,
+           "connection.id", profiles.name, "connection.autoconnect", "yes",
+           "connection.autoconnect-priority", str(profiles.priority),
+           "connection.autoconnect-retries", "1")
+        if setting(new, "802-11-wireless.bssid").upper() != ap.bssid:
+            raise Error("Could not verify the saved access point.")
+        verify_sample(iface, new, ap, "while saving")
+        write_preferences({**pairs, base: new})
+        if previous:
+            try:
+                nm("connection", "delete", "uuid", previous)
+            except BaseException:
+                # A timeout can arrive after NetworkManager finished deletion.
+                if previous in inventory():
+                    write_preferences(pairs)
+                    raise
+    except BaseException:
+        if new:
+            nm("connection", "delete", "uuid", new)
+        raise
+    print(f"Saved and connected to {profiles.name!r} on {ap.label()}.")
+    print("The original profile remains available. Use wifi-pick restore to undo.")
+
+
+def restore_roaming(iface, active, profiles):
+    # Re-activate without an AP argument to clear even a temporary session lock.
+    activate(iface, active, profiles.base)
+    if profiles.preferred:
+        pairs = read_preferences()
+        nm("connection", "delete", "uuid", profiles.preferred)
+        pairs.pop(profiles.base, None)
+        write_preferences(pairs)
+    print("Normal roaming restored on the original Wi-Fi profile.")
+
+
 def gateway_probe(iface, result):
     gateway = nm("-g", "IP4.GATEWAY", "device", "show", iface)
     if not gateway:
@@ -252,87 +394,110 @@ def summary(results):
 
 def menu(aps, count):
     print(f"\n[T] Test {count} and choose    [B] Test and join fastest    [C] Current only")
+    print("[S] Test twice and save a preferred AP    [R] Restore normal roaming")
     print("Enter a row number to connect directly. Switching may interrupt calls or SSH.")
     while True:
-        key = input("Choose T, B, C, a row number, or Enter to quit > ").strip().lower()
+        key = input("Choose T, B, C, S, R, a row number, or Enter to quit > ").strip().lower()
         if key in ("", "q"):
             return "quit", None
-        if key in ("t", "b", "c"):
-            return {"t": "choose", "b": "best", "c": "current"}[key], None
+        if key in ("t", "b", "c", "s", "r"):
+            return {"t": "choose", "b": "best", "c": "current",
+                    "s": "save", "r": "restore"}[key], None
         if key.isdecimal() and 1 <= int(key) <= len(aps):
             return "connect", aps[int(key) - 1]
 
 
-def compare(iface, uuid, aps, url, mode, target):
-    original = aps[0]
-    revert = False
-    try:
-        if mode != "connect":
-            results = []
-            for i, ap in enumerate(aps, 1):
-                print(f"[{i}/{len(aps)}] Testing {ap.label()}...", flush=True)
-                try:
-                    if i > 1:
-                        revert = True
-                        join(iface, uuid, ap)
-                    try:
-                        result = measure(iface, uuid, ap, url)
-                    except Roamed as exc:
-                        if len(aps) == 1:
-                            raise  # Current-only checks must never reconnect.
-                        print(f"  {exc} Retrying {ap.label()} once...", flush=True)
-                        revert = True
-                        retry_on_ap(iface, uuid, ap)
-                        result = measure(iface, uuid, ap, url)
-                except ResetError:
-                    raise
-                except Error as exc:
-                    result = Result(ap, note=str(exc))
-                results.append(result)
-                if len(aps) > 1:
-                    speed = f"{result.speed:.2f} Mbps" if result.speed is not None else "No download"
-                    print(f"      {speed}  {result.note}".rstrip(), flush=True)
-                check_profile(iface, uuid)
-            summary(results)
-            valid = ranked(results)
-            if not valid:
-                raise Error("No usable downloads. Try another --url or rerun the test.")
-            if len(aps) == 1:
-                return
-            winner = valid[0]
-            label = "Fastest measured" if len(valid) >= 2 else "Only usable download"
-            print(f"\n{label}  {winner.ap.label()}  ({winner.speed:.2f} Mbps)")
-            if mode == "test":
-                return
-            if mode == "best":
-                if len(valid) < 2:
-                    raise Error("Need two usable samples for automatic selection.")
-                target = winner.ap
-            else:
-                key = input("B to join this AP, row number to pick, Enter to return > ").strip().lower()
-                if key == "b":
-                    target = winner.ap
-                elif key.isdecimal() and 1 <= int(key) <= len(aps):
-                    target = aps[int(key) - 1]
-                else:
-                    return
+def run_round(iface, uuid, aps, url):
+    results = []
+    for i, ap in enumerate(aps, 1):
+        print(f"[{i}/{len(aps)}] Testing {ap.label()}...", flush=True)
+        try:
+            if len(aps) > 1:
+                join(iface, uuid, ap)
+            try:
+                result = measure(iface, uuid, ap, url)
+            except Roamed as exc:
+                if len(aps) == 1:
+                    raise  # Current-only checks must never reconnect.
+                print(f"  {exc} Retrying {ap.label()} once...", flush=True)
+                retry_on_ap(iface, uuid, ap)
+                result = measure(iface, uuid, ap, url)
+        except ResetError:
+            raise
+        except Error as exc:
+            result = Result(ap, note=str(exc))
+        results.append(result)
+        if len(aps) > 1:
+            speed = f"{result.speed:.2f} Mbps" if result.speed is not None else "No download"
+            print(f"      {speed}  {result.note}".rstrip(), flush=True)
+        check_profile(iface, uuid)
+    summary(results)
+    valid = ranked(results)
+    if not valid:
+        raise Error("No usable downloads. Try another --url or rerun the test.")
+    if len(aps) > 1:
+        label = "Fastest measured" if len(valid) >= 2 else "Only usable download"
+        print(f"\n{label}  {valid[0].ap.label()}  ({valid[0].speed:.2f} Mbps)")
+    return valid
 
-        revert = True
-        join(iface, uuid, target)
+
+def choose_target(iface, uuid, aps, url, mode):
+    valid = run_round(iface, uuid, aps, url)
+    if mode == "test" or len(aps) == 1:
+        return None
+    winner = valid[0].ap
+    if mode in ("best", "save"):
+        if len(valid) < 2:
+            raise Error("Need two usable samples for automatic selection.")
+        if mode == "save":
+            print("Retesting the two fastest APs before saving...")
+            final = run_round(iface, uuid, [r.ap for r in valid[:2]], url)
+            if len(final) != 2 or final[0].ap != winner:
+                raise Error("No consistent winner across both tests. Preference unchanged.")
+        return winner
+    key = input("B to join this AP, row number to pick, Enter to return > ").strip().lower()
+    if key == "b":
+        return winner
+    if key.isdecimal() and 1 <= int(key) <= len(aps):
+        return aps[int(key) - 1]
+    return None
+
+
+def compare(iface, active, profiles, aps, url, mode, target):
+    # Test through the unrestricted profile even if we started on the saved AP.
+    base = profiles.base
+    revert = mode == "connect" or len(aps) > 1
+    try:
+        if base != active:
+            activate(iface, active, base)
+        if mode != "connect":
+            target = choose_target(iface, base, aps, url, mode)
+            if not target:
+                return
+        if mode == "save":
+            save_preference(iface, profiles, target)
+        else:
+            join(iface, base, target)
+            print(f"Connected to {target.label()}. Saved preferences unchanged.")
         revert = False
-        print(f"Connected to {target.label()}. No permanent AP lock.")
     finally:
         if revert:
-            restore(iface, uuid, original)
+            if active == base:
+                restore(iface, base, aps[0])
+            elif profile(iface) != active:
+                activate(iface, base, active, aps[0])
+                print(f"Back on {aps[0].label()}.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Open the menu with wifi-pick. 'list' scans, 'current' tests without "
         "switching, 'test' compares then returns, 'best' joins the fastest, "
-        "and 'connect BSSID' selects a specific AP. Switching can interrupt calls or SSH."))
+        "'save' retests the top two and saves the repeat winner, 'restore' removes "
+        "the preference and resumes roaming, and 'connect BSSID' selects one AP. "
+        "Switching can interrupt calls or SSH."))
     parser.add_argument("action", nargs="?", default="menu",
-                        choices=("menu", "list", "current", "test", "best", "connect"))
+                        choices=("menu", "list", "current", "test", "best", "save", "restore", "connect"))
     parser.add_argument("bssid", nargs="?", help="access point address for connect")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--top", type=int, default=4, metavar="N",
@@ -366,7 +531,7 @@ def main():
         show(aps, count)
     if mode == "list":
         return
-    if mode != "connect":
+    if mode not in ("connect", "restore"):
         print(f"Direct download from {url.hostname}, up to 5 MB per attempt.")
     target = None
     if mode == "menu":
@@ -379,13 +544,21 @@ def main():
             raise Error("Choose a BSSID from 'wifi-pick list' on the current network.")
     if mode == "current":
         count = 1
-    if mode == "connect" or count > 1:
-        if nm("-g", "802-11-wireless.bssid", "connection", "show", "uuid", uuid):
-            raise Error("This Wi-Fi profile is locked to a specific AP. No changes made.")
-        print("Switching access points may briefly interrupt Wi-Fi.")
+    if mode == "save" and count < 2:
+        raise Error("Saving needs at least two visible APs. Preference unchanged.")
     if linked(iface) != aps[0].bssid or profile(iface) != uuid:
         raise Error("Wi-Fi changed since the scan. Run again for a fresh list.")
-    compare(iface, uuid, aps[:count], args.url, mode, target)
+    if mode in ("connect", "restore") or count > 1:
+        profiles = resolve_profiles(uuid, ssid, mode == "save")
+        print("Switching access points may briefly interrupt Wi-Fi.", flush=True)
+        if mode == "restore":
+            restore_roaming(iface, uuid, profiles)
+            return
+        if mode == "save":
+            print(f"Will save the repeat winner as {profiles.name!r}.")
+    else:
+        profiles = Profiles(uuid, "", None, 0)
+    compare(iface, uuid, profiles, aps[:count], args.url, mode, target)
 
 
 def interrupt(*_):

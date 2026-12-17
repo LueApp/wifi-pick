@@ -1,5 +1,7 @@
 """Run complete CLI flows with a simulated Wi-Fi adapter. No network I/O."""
 import io
+import os
+import tempfile
 import subprocess
 import unittest
 from contextlib import redirect_stdout
@@ -10,10 +12,22 @@ import wifi_pick as wp
 A, B, C, D, GUEST = [f"00:11:22:33:44:0{i}" for i in range(1, 6)]
 
 
+BASE = "11111111-2222-4333-8444-555555555555"
+
+
 class WiFiTests(unittest.TestCase):
     def setUp(self):
         self.active = A
-        self.profile = "my-profile"
+        self.profile = BASE
+        state_home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": state_home}))
+        self.profiles = {BASE: {"connection.id": "Wi:Fi", "802-11-wireless.ssid": "Wi:Fi",
+                                "connection.autoconnect": "yes",
+                                "connection.autoconnect-priority": "0"}}
+        self.fail_activation = set()
+        self.fail_save = False
+        self.fail_delete = set()
+        self.created = []
         self.pin = ""
         self.pin_changes = []
         self.joins = []
@@ -39,30 +53,66 @@ class WiFiTests(unittest.TestCase):
             if args == ("-f", "DEVICE,TYPE,STATE", "device", "status"):
                 out = "eth0:ethernet:connected\nwlan0:wifi:connected"
             elif args[0] == "-f" and args[2:5] == ("device", "wifi", "list"):
-                out = "\n".join([f" :{GUEST}:36:5180 MHz:99:Guest",
-                                 f" :{D}:157:5785 MHz:98:Wi:Fi",
-                                 f" :{B}:60:5300 MHz:72:Wi:Fi",
-                                 f" :{C}:52:5260 MHz:67:Wi:Fi",
-                                 f"*:{A}:157:5785 MHz:48:Wi:Fi"])
+                entries = [(D, 157, 5785, 98), (B, 60, 5300, 72),
+                           (C, 52, 5260, 67), (A, 157, 5785, 48)]
+                out = f" :{GUEST}:36:5180 MHz:99:Guest\n" + "\n".join(
+                    f"{'*' if mac == self.active else ' '}:{mac}:{ch}:{freq} MHz:{sig}:Wi:Fi"
+                    for mac, ch, freq, sig in entries)
             elif args[:2] == ("-g", "GENERAL.CON-UUID"):
                 out = self.profile
             elif args[:2] == ("-g", "IP4.GATEWAY"):
                 out = "192.0.2.1"
-            elif args[:2] == ("-g", "802-11-wireless.bssid"):
-                out = self.pin
-            elif args[:-1] == ("connection", "modify", "--temporary", "uuid",
-                                "my-profile", "802-11-wireless.bssid"):
-                self.pin = args[-1]
-                self.pin_changes.append(self.pin)
+            elif args == ("-f", "UUID,NAME", "connection", "show"):
+                out = "\n".join(f"{uid}:{data['connection.id']}"
+                                for uid, data in self.profiles.items())
+            elif args[:5] == ("-g", "connection.uuid", "connection", "show", "id"):
+                out = next(uid for uid, data in self.profiles.items()
+                           if data["connection.id"] == args[5])
+            elif args[0] == "-g" and args[2:5] == ("connection", "show", "uuid"):
+                if args[5] == BASE and args[1] == "802-11-wireless.bssid":
+                    out = self.pin
+                else:
+                    out = self.profiles[args[5]].get(args[1], "")
+            elif args[:5] == ("connection", "clone", "--temporary", "uuid", BASE):
+                new = str(wp.uuidlib.uuid4())
+                self.created.append(new)
+                self.profiles[new] = {**self.profiles[BASE], "connection.id": args[-1]}
                 out = ""
-            elif args[:-1] == ("-w", "17", "connection", "up", "uuid", "my-profile",
-                                "ifname", "wlan0", "ap"):
-                ap = args[-1]
+            elif args[:2] == ("connection", "modify"):
+                uid = args[args.index("uuid") + 1]
+                fields = args[args.index("uuid") + 2:]
+                self.assertEqual(len(fields) % 2, 0)
+                if uid == BASE:
+                    self.assertIn("--temporary", args)
+                    self.assertEqual(fields[0], "802-11-wireless.bssid")
+                    self.pin = fields[1]
+                    self.pin_changes.append(self.pin)
+                elif self.fail_save and "--temporary" not in args:
+                    code = 1
+                else:
+                    self.profiles[uid].update(zip(fields[::2], fields[1::2]))
+                out = ""
+            elif args[:3] == ("connection", "delete", "uuid"):
+                self.assertNotEqual(args[3], BASE)
+                if args[3] in self.fail_delete:
+                    code = 1
+                else:
+                    del self.profiles[args[3]]
+                    if self.profile == args[3]:
+                        self.profile = ""
+                out = ""
+            elif args[:5] == ("-w", "17", "connection", "up", "uuid"):
+                uid = args[5]
+                self.assertEqual(args[6:8], ("ifname", "wlan0"))
+                ap = args[9] if len(args) > 8 else A
                 self.joins.append(ap)
-                if ap in self.failed_aps:
+                if ap in self.failed_aps or uid in self.fail_activation:
                     code = 10
-                elif ap not in self.ignore or self.pin == ap:
-                    self.active = ap
+                else:
+                    self.profile = uid
+                    pin = self.profiles[uid].get("802-11-wireless.bssid", self.pin)
+                    if ap not in self.ignore or pin == ap:
+                        self.active = pin or ap
                 out = ""
             else:
                 self.fail_command(cmd)
@@ -278,6 +328,143 @@ class WiFiTests(unittest.TestCase):
         with self.assertRaisesRegex(wp.Error, "profile changed"):
             self.cli("test")
         self.assertEqual(self.joins, [B])
+
+    def test_menu_save_and_restore_keep_original_settings(self):
+        original = self.profiles[BASE].copy()
+        self.cli(answers=["S"])
+        self.assertEqual(self.downloads, [A, B, C, D, B, A])
+        self.assertEqual(wp.read_preferences(), {BASE: self.profile})
+        self.assertNotEqual(self.profile, BASE)
+        saved = self.profiles[self.profile]
+        self.assertEqual(saved["connection.id"], "Wi:Fi-Best")
+        self.assertEqual(saved["connection.autoconnect"], "yes")
+        self.assertEqual(saved["connection.autoconnect-priority"], "10")
+        self.assertEqual(saved["connection.autoconnect-retries"], "1")
+        self.assertEqual(saved["802-11-wireless.bssid"], B)
+        self.assertEqual(saved["802-11-wireless.channel"], "")
+        self.assertEqual(saved["802-11-wireless.band"], "")
+        self.assertEqual(self.active, B)
+        self.cli(answers=["R"])
+        self.assertEqual(wp.read_preferences(), {})
+        self.assertEqual(self.profiles, {BASE: original})
+        self.assertEqual(self.profile, BASE)
+        self.assertEqual(len(self.downloads), 6)
+
+    def test_save_again_from_preferred_replaces_old_choice(self):
+        self.cli("save")
+        old = self.profile
+        self.transfer[A] = (0, "200 5000000 0.5")
+        self.cli("save")
+        self.assertEqual(self.active, A)
+        self.assertNotIn(old, self.profiles)
+        self.assertEqual(set(self.profiles), {BASE, self.profile})
+        self.assertEqual(wp.read_preferences(), {BASE: self.profile})
+
+    def test_retest_returns_to_preference_then_temporary_best_leaves_it_saved(self):
+        self.cli("save")
+        old = self.profile
+        self.transfer[A] = (0, "200 5000000 0.5")
+        self.cli("test")
+        self.assertEqual((self.profile, self.active), (old, B))
+        self.cli("best")
+        self.assertEqual((self.profile, self.active), (BASE, A))
+        self.assertEqual(wp.read_preferences(), {BASE: old})
+        self.cli("restore")
+        self.assertEqual(set(self.profiles), {BASE})
+
+    def test_changed_winner_does_not_persist(self):
+        def slow_down_winner():
+            if len(self.downloads) == 2:
+                self.transfer[B] = (0, "200 5000000 7")
+        self.on_download = slow_down_winner
+        with self.assertRaisesRegex(wp.Error, "consistent winner"):
+            self.cli("save", "--top", "2")
+        self.assertFalse(self.created or wp.read_preferences())
+        self.assertEqual(self.active, A)
+
+    def test_missing_confirmation_does_not_persist(self):
+        def interrupt_runner_up():
+            if len(self.downloads) == 2:
+                self.transfer[A] = (28, "000 0 6")
+        self.on_download = interrupt_runner_up
+        with self.assertRaisesRegex(wp.Error, "consistent winner"):
+            self.cli("save", "--top", "2")
+        self.assertFalse(self.created)
+
+    def test_save_requires_two_candidates(self):
+        with self.assertRaisesRegex(wp.Error, "two visible"):
+            self.cli("save", "--top", "1")
+        self.assertFalse(self.joins or self.created)
+
+    def test_unrelated_profile_with_same_name_is_untouched(self):
+        other = str(wp.uuidlib.uuid4())
+        self.profiles[other] = {"connection.id": "Wi:Fi-Best"}
+        with self.assertRaisesRegex(wp.Error, "already uses"):
+            self.cli("save")
+        self.assertFalse(self.created or self.joins)
+        self.cli("restore")
+        self.assertIn(other, self.profiles)
+
+    def test_restore_refuses_modified_profile(self):
+        self.cli("save")
+        old = self.profile
+        self.profiles[old]["connection.id"] = "Manual profile"
+        with self.assertRaisesRegex(wp.Error, "modified outside"):
+            self.cli("restore")
+        self.assertIn(old, self.profiles)
+
+    def test_failed_save_keeps_previous_preference(self):
+        self.cli("save")
+        old = self.profile
+        self.fail_save = True
+        with self.assertRaises(wp.Error):
+            self.cli("save")
+        self.assertEqual((self.profile, self.active), (old, B))
+        self.assertEqual(wp.read_preferences(), {BASE: old})
+        self.assertEqual(set(self.profiles), {BASE, old})
+
+    def test_failed_activation_removes_staged_profile(self):
+        def reject_stage(*cmd, timeout=None):
+            if "up" in cmd and self.created:
+                self.fail_activation.add(self.created[-1])
+            return self.fake_run(*cmd, timeout=timeout)
+        with patch.object(wp, "run", reject_stage), self.assertRaises(wp.Error):
+            self.cli("save")
+        self.assertEqual(set(self.profiles), {BASE})
+        self.assertEqual((self.profile, self.active), (BASE, A))
+        self.assertFalse(wp.read_preferences())
+
+    def test_failed_state_write_rolls_back(self):
+        with patch.object(wp, "write_preferences", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.cli("save")
+        self.assertEqual(set(self.profiles), {BASE})
+        self.assertEqual((self.profile, self.active), (BASE, A))
+
+    def test_failed_old_profile_removal_rolls_back_new_one(self):
+        self.cli("save")
+        old = self.profile
+        self.fail_delete.add(old)
+        with self.assertRaises(wp.Error):
+            self.cli("save")
+        self.assertEqual(set(self.profiles), {BASE, old})
+        self.assertEqual(wp.read_preferences(), {BASE: old})
+        self.assertEqual(self.profile, old)
+
+    def test_private_temp_state_and_no_automatic_fallback_guard(self):
+        self.profiles[BASE]["connection.autoconnect"] = "no"
+        with self.assertRaisesRegex(wp.Error, "autoconnect"):
+            self.cli("save")
+        self.assertFalse(self.created or self.downloads)
+
+    def test_restore_keeps_preference_when_baseline_activation_fails(self):
+        self.cli("save")
+        old = self.profile
+        self.fail_activation.add(BASE)
+        with self.assertRaises(wp.Error):
+            self.cli("restore")
+        self.assertEqual(wp.read_preferences(), {BASE: old})
+        self.assertIn(old, self.profiles)
 
 
 if __name__ == "__main__":
