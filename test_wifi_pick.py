@@ -388,7 +388,7 @@ class WiFiTests(unittest.TestCase):
     def test_menu_save_and_restore_keep_original_settings(self):
         original = self.profiles[BASE].copy()
         self.cli(answers=["S"])
-        self.assertEqual(self.downloads, [A, B, C, D, B, A])
+        self.assertEqual(self.downloads, [A, B, C, D, B, A, A, B])
         self.assertEqual(wp.read_preferences(), {BASE: self.profile})
         self.assertNotEqual(self.profile, BASE)
         saved = self.profiles[self.profile]
@@ -404,7 +404,7 @@ class WiFiTests(unittest.TestCase):
         self.assertEqual(wp.read_preferences(), {})
         self.assertEqual(self.profiles, {BASE: original})
         self.assertEqual(self.profile, BASE)
-        self.assertEqual(len(self.downloads), 6)
+        self.assertEqual(len(self.downloads), 8)
 
     def test_save_again_from_preferred_replaces_old_choice(self):
         self.cli("save")
@@ -428,20 +428,23 @@ class WiFiTests(unittest.TestCase):
         self.cli("restore")
         self.assertEqual(set(self.profiles), {BASE})
 
-    def test_changed_winner_does_not_persist(self):
+    def test_first_round_speed_spike_loses_to_better_median(self):
         def slow_down_winner():
             if len(self.downloads) == 2:
                 self.transfer[B] = (0, "200 5000000 7")
         self.on_download = slow_down_winner
-        with self.assertRaisesRegex(wp.Error, "consistent winner"):
-            self.cli("save", "--top", "2")
-        self.assertFalse(self.created or wp.read_preferences())
+        out = self.cli("save", "--top", "2")
+        self.assertEqual(self.downloads, [A, B, B, A, A, B])
+        self.assertIn("sample 3/3", out)
+        self.assertEqual(self.profiles[self.profile]["802-11-wireless.bssid"], A)
         self.assertEqual(self.active, A)
 
     def test_save_with_missing_radio_and_reversed_finalists(self):
         radios = {A: (52, 5260, 61), B: (157, 5785, 55), C: (36, 5180, 49), D: (149, 5745, 45)}
-        samples = {A: [(1.68, 30)], C: [(8.70, 27.8), (0.96, 5.7)],
-                   D: [(7.21, 6.3), (5.72, 1067)]}
+        # The reported trace ended after sample two. Add a synthetic third
+        # sample where the faster radio loses once the latency spike counts.
+        samples = {A: [(1.68, 30)], C: [(8.70, 27.8), (0.96, 5.7), (6, 9)],
+                   D: [(7.21, 6.3), (5.72, 1067), (7.10, 11)]}
         self.ignore.update([C, D])
         self.simulate_missing_ap(refresh=lambda data: data.replace(B, ""))
         adapter = wp.run
@@ -464,22 +467,84 @@ class WiFiTests(unittest.TestCase):
                     for mac, (ch, freq, sig) in radios.items() if mac in result.stdout)
             return result
 
-        with patch.object(wp, "run", replay), self.assertRaisesRegex(wp.Error, "ch +36.*ch +149"):
-            self.cli(answers=["S"])
+        with patch.object(wp, "run", replay):
+            out = self.cli(answers=["S"])
         self.assertEqual((self.rescans, self.attempts), (1, 1))
-        self.assertEqual(self.downloads, [A, C, D, C, D])
-        self.assertIn("1067.0", self.out.getvalue())
-        self.assertEqual((self.profile, self.active), (BASE, A))
-        self.assertFalse(self.created or wp.read_preferences())
+        self.assertEqual(self.downloads, [A, C, D, C, D, D, C])
+        self.assertIn("1067.0", out)
+        self.assertIn("4.84", out)
+        self.assertEqual(self.active, C)
+        self.assertEqual(self.profiles[self.profile]["802-11-wireless.bssid"], C)
 
     def test_missing_confirmation_does_not_persist(self):
         def interrupt_runner_up():
             if len(self.downloads) == 2:
                 self.transfer[A] = (28, "000 0 6")
         self.on_download = interrupt_runner_up
-        with self.assertRaisesRegex(wp.Error, "consistent winner"):
+        with self.assertRaisesRegex(wp.Error, "two usable downloads per finalist"):
             self.cli("save", "--top", "2")
         self.assertFalse(self.created)
+        self.assertEqual((self.profile, self.active), (BASE, A))
+
+    def test_packet_loss_can_outweigh_a_small_speed_advantage(self):
+        self.transfer[B] = (0, "200 5000000 3.5")
+
+        def lose_packets(iface, result):
+            result.rtt = 5
+            result.loss = 16.67 if result.ap.bssid == B else 0
+
+        with patch.object(wp, "gateway_probe", lose_packets):
+            self.cli("save", "--top", "2")
+        self.assertEqual(self.active, A)
+
+    def test_score_combines_loss_latency_and_failed_download(self):
+        ap = wp.AP(A, 52, 5260, 61)
+        trials = [wp.Result(ap, 12, 0, 50), wp.Result(ap, 18, 20, 100),
+                  wp.Result(ap, None, 0, 5)]
+        finalist = wp.score_finalist(trials, use_ping=True)
+        self.assertEqual(finalist.usable, 2)
+        self.assertEqual(finalist.median_speed, 15)
+        self.assertAlmostEqual(finalist.score, 15 * (1 + 0.8 * 0.5 + 0) / 3)
+
+    def test_blocked_gateway_pings_on_both_use_downloads_only(self):
+        def blocked(iface, result):
+            result.loss = 100
+
+        with patch.object(wp, "gateway_probe", blocked):
+            out = self.cli("save", "--top", "2")
+        self.assertIn("Scoring download results only", out)
+        self.assertEqual(self.active, B)
+
+    def test_failed_round_counts_against_finalist_but_third_is_still_measured(self):
+        self.transfer[B] = (0, "200 5000000 3.5")
+
+        def drop_one():
+            if len(self.downloads) == 2:
+                self.transfer[B] = (28, "000 0 6")
+            elif len(self.downloads) == 3:
+                self.transfer[B] = (0, "200 5000000 3.5")
+
+        self.on_download = drop_one
+        out = self.cli("save", "--top", "2")
+        self.assertEqual(self.downloads.count(B), 3)
+        self.assertIn("2/3", out)
+        self.assertEqual(self.active, A)
+
+    def test_last_sample_cancel_keeps_existing_preference(self):
+        self.cli("save")
+        saved = self.profile
+        self.downloads.clear()
+        self.transfer[D] = (0, "200 5000000 5")
+
+        def cancel():
+            if len(self.downloads) == 6:
+                raise KeyboardInterrupt
+
+        self.on_download = cancel
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli("save", "--top", "2")
+        self.assertEqual(self.profile, saved)
+        self.assertEqual(wp.read_preferences(), {BASE: saved})
 
     def test_save_requires_two_candidates(self):
         with self.assertRaisesRegex(wp.Error, "two visible"):

@@ -14,9 +14,11 @@ import time
 import uuid as uuidlib
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import mean, median
 from urllib.parse import urlsplit
 
 LIMIT = 5_000_000
+GATEWAY_TARGET_MS = 50
 DEFAULT_URL = f"https://speed.cloudflare.com/__down?bytes={LIMIT}"
 MAC = r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}"
 
@@ -408,6 +410,69 @@ def ranked(results):
                   key=lambda r: (-r.speed, value(r.loss), value(r.rtt)))
 
 
+@dataclass(frozen=True)
+class Finalist:
+    ap: AP
+    usable: int
+    median_speed: float
+    worst_ping: float | None
+    mean_loss: float | None
+    score: float
+
+    def row(self):
+        ping = "—" if self.worst_ping is None else f"{self.worst_ping:.1f}"
+        loss = "—" if self.mean_loss is None else f"{self.mean_loss:.1f}%"
+        return (f"{self.ap.label()}  {self.usable}/3  {self.median_speed:>9.2f}"
+                f"  {ping:>8}  {loss:>6}  {self.score:>7.2f}")
+
+
+def score_finalist(samples, use_ping):
+    # Each attempt contributes at most one third of the total weight.
+    # A failed download gets no credit, even when gateway pings succeeded.
+    speeds = [r.speed for r in samples if r.speed is not None]
+    pings = [r.rtt for r in samples if r.rtt is not None]
+    losses = [r.loss for r in samples if r.loss is not None]
+    weight = 0.0
+    for r in samples:
+        if r.speed is None:
+            continue
+        if not use_ping:
+            weight += 1
+        elif r.rtt is not None:
+            delivery = 1 - (r.loss or 0) / 100
+            weight += delivery * GATEWAY_TARGET_MS / max(GATEWAY_TARGET_MS, r.rtt)
+    speed = median(speeds)
+    return Finalist(samples[0].ap, len(speeds), speed, max(pings, default=None),
+                    mean(losses) if losses else None, speed * weight / len(samples))
+
+
+def select_preference(iface, uuid, first, url):
+    samples = {r.ap: [r] for r in first}
+    order = list(samples)
+    for number in (2, 3):
+        print(f"\nFinalists · sample {number}/3", flush=True)
+        for result in run_round(iface, uuid, order, url):
+            samples[result.ap].append(result)
+        order.reverse()  # Start the last round on the AP we just tested.
+
+    use_ping = any(r.speed is not None and r.rtt is not None
+                   for group in samples.values() for r in group)
+    scores = [score_finalist(group, use_ping) for group in samples.values()]
+    scores.sort(key=lambda f: (f.score, f.usable), reverse=True)
+    print("\nChannel / access point      OK  Med. Mbps  Worst ms    Loss    Score")
+    for finalist in scores:
+        print(finalist.row())
+    if use_ping:
+        print(f"Packet loss and gateway pings above {GATEWAY_TARGET_MS} ms reduce the score.")
+    else:
+        print("No gateway replies for usable downloads. Scoring download results only.")
+    if any(f.usable < 2 for f in scores):
+        raise Error("Need two usable downloads per finalist. Preference unchanged.")
+    winner = scores[0]
+    print(f"Selected {winner.ap.label()} by score ({winner.score:.2f}).")
+    return winner.ap
+
+
 def show(aps, count):
     print("      Channel   MHz   Signal   Access point")
     for i, ap in enumerate(aps, 1):
@@ -424,7 +489,7 @@ def summary(results):
 
 def menu(aps, count):
     print(f"\n[T] Test {count} and choose    [B] Test and join fastest    [C] Current only")
-    print("[S] Test twice and save a preferred AP    [R] Restore normal roaming")
+    print("[S] Save best AP (3 samples per finalist)    [R] Restore normal roaming")
     print("Enter a row number to connect directly. Switching may interrupt calls or SSH.")
     while True:
         key = input("Choose T, B, C, S, R, a row number, or Enter to quit > ").strip().lower()
@@ -462,17 +527,16 @@ def run_round(iface, uuid, aps, url):
             print(f"      {speed}  {result.note}".rstrip(), flush=True)
         check_profile(iface, uuid)
     summary(results)
-    valid = ranked(results)
+    return results
+
+
+def choose_target(iface, uuid, aps, url, mode):
+    valid = ranked(run_round(iface, uuid, aps, url))
     if not valid:
         raise Error("No usable downloads. Try another --url or rerun the test.")
     if len(aps) > 1:
         label = "Fastest measured" if len(valid) >= 2 else "Only usable download"
         print(f"\n{label}  {valid[0].ap.label()}  ({valid[0].speed:.2f} Mbps)")
-    return valid
-
-
-def choose_target(iface, uuid, aps, url, mode):
-    valid = run_round(iface, uuid, aps, url)
     if mode == "test" or len(aps) == 1:
         return None
     winner = valid[0].ap
@@ -480,14 +544,7 @@ def choose_target(iface, uuid, aps, url, mode):
         if len(valid) < 2:
             raise Error("Need two usable samples for automatic selection.")
         if mode == "save":
-            print("Retesting the two fastest APs before saving...")
-            final = run_round(iface, uuid, [r.ap for r in valid[:2]], url)
-            if len(final) != 2:
-                raise Error("No consistent winner. One finalist could not be retested. "
-                            "Preference unchanged.")
-            if final[0].ap != winner:
-                raise Error(f"No consistent winner. {winner.label()} won the first round, "
-                            f"but {final[0].ap.label()} won the retest. Preference unchanged.")
+            return select_preference(iface, uuid, valid[:2], url)
         return winner
     key = input("B to join this AP, row number to pick, Enter to return > ").strip().lower()
     if key == "b":
@@ -527,7 +584,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Open the menu with wifi-pick. 'list' scans, 'current' tests without "
         "switching, 'test' compares then returns, 'best' joins the fastest, "
-        "'save' retests the top two and saves the repeat winner, 'restore' removes "
+        "'save' scores the top two on three samples each, 'restore' removes "
         "the preference and resumes roaming, and 'connect BSSID' selects one AP. "
         "Switching can interrupt calls or SSH."))
     parser.add_argument("action", nargs="?", default="menu",
@@ -589,7 +646,7 @@ def main():
             restore_roaming(iface, uuid, profiles)
             return
         if mode == "save":
-            print(f"Will save the repeat winner as {profiles.name!r}.")
+            print(f"Scoring the top two over three samples each for {profiles.name!r}.")
     else:
         profiles = Profiles(uuid, "", None, 0)
     compare(iface, uuid, profiles, aps[:count], args.url, mode, target)
