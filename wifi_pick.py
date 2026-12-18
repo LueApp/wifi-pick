@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 LIMIT = 5_000_000
 GATEWAY_TARGET_MS = 50
-DEFAULT_URL = f"https://speed.cloudflare.com/__down?bytes={LIMIT}"
+DEFAULT_URL = "https://mirrors.aliyun.com/ubuntu/dists/noble/universe/binary-amd64/Packages.xz"
 MAC = r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}"
 
 
@@ -374,6 +374,9 @@ def download(iface, url, result):
     partial = proc.returncode == 28
     if status not in ("200", "206") or proc.returncode not in (0, 28):
         result.note = f"curl error {proc.returncode}" if proc.returncode else f"HTTP {status}"
+    elif url == DEFAULT_URL and (status != "206" or (not partial and size != LIMIT)):
+        # The mirror file is larger than LIMIT. A 200 page may be a browser challenge.
+        result.note = "Expected a 5 MB range from the mirror. Try another --url."
     elif size < 32768 or elapsed <= 0:
         result.note = "too little data"
     else:
@@ -596,7 +599,7 @@ def main():
     group.add_argument("--all", action="store_true", help="test all APs on this Wi-Fi")
     parser.add_argument("--interface", help="Wi-Fi adapter to use")
     parser.add_argument("--url", default=DEFAULT_URL,
-                       help="HTTP(S) test file, up to 5 MB per attempt (default speed.cloudflare.com)")
+                       help=f"HTTP(S) test file, up to 5 MB per attempt (default {urlsplit(DEFAULT_URL).hostname})")
     args = parser.parse_args()
     if (args.action == "connect") != bool(args.bssid):
         parser.error("only 'connect' takes a BSSID, e.g. wifi-pick connect AA:BB:CC:DD:EE:FF")

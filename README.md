@@ -88,12 +88,32 @@ NetworkManager manages credentials and may request permission to create profiles
 
 If more than one Wi-Fi adapter is connected, use `--interface` with the adapter name shown by `nmcli device status`, for example `wifi-pick list --interface wlan0`.
 
+## Download server
+
+Wi-Fi Pick defaults to [Alibaba Cloud's Ubuntu mirror](https://developer.aliyun.com/mirror/ubuntu)
+(`mirrors.aliyun.com`) for tests in mainland China. Each attempt requests the
+first 5 MB of the same compressed Ubuntu package index over HTTPS. The data
+is discarded. This measures the route to the mirror, which can vary by network.
+Wi-Fi Pick keeps the same URL for every access point and retry, with no automatic
+fallback to another site.
+
+Use `--url` to change the destination for one run. For example, try Huawei Cloud's
+mirror or use a file on a wired machine on your LAN to reduce the effect of
+internet traffic.
+
+```sh
+wifi-pick current --url https://mirrors.huaweicloud.com/ubuntu/dists/noble/universe/binary-amd64/Packages.xz
+wifi-pick test --url http://192.168.1.10/test.bin
+```
+
+Use a direct HTTP or HTTPS file URL with no redirects. A 5 MB file works well.
+Larger files require HTTP range support.
+
 ## Reading the measurements
 
-- **Mbps** is the effective download rate including connection setup. Higher is faster. Each attempt requests up to 5 MB from `speed.cloudflare.com` over IPv4 with an eight-second limit. Four access points use up to 20 MB, or up to 40 MB including both extra rounds in save mode. Roaming retries can double those totals. Downloads go directly over the chosen adapter and bypass proxy environment variables. They are discarded.
+- **Mbps** is the effective download rate including connection setup. Higher is faster. Each attempt requests up to 5 MB over IPv4 with an eight-second limit. Four access points use up to 20 MB, or up to 40 MB including both extra rounds in save mode. Roaming retries can double those totals. Downloads go directly over the chosen adapter and bypass proxy environment variables.
 - **Partial** means the time limit expired after at least 32 KiB arrived. The rate uses the actual bytes transferred. Small samples, HTTP errors, failed connections and detected changes of access point are excluded. If every test fails, the tool gives no recommendation.
 - **Ping ms** and **Loss** come from six pings to the local IPv4 gateway. Lower is better. Some networks limit ping replies. **B** and **T** rank by download speed, with loss and latency breaking ties. **S** uses the repeated measurements described above.
-- The internet route, test server and other traffic can affect results. For a local comparison, point the tool at a file on a wired machine on your LAN, for example `wifi-pick test --url http://192.168.1.10/test.bin`. Use a direct HTTP or HTTPS file URL with no redirects. A 5 MB file works well. Larger files require range support.
 
 ## What happens when switching
 

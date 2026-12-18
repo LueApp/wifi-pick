@@ -32,11 +32,12 @@ class WiFiTests(unittest.TestCase):
         self.pin_changes = []
         self.joins = []
         self.downloads = []
+        self.urls = []
         self.pings = []
         self.failed_aps = set()
         self.ignore = set()
-        self.transfer = {A: (0, "200 5000000 4"), B: (0, "200 5000000 1"),
-                         C: (28, "200 100000 8"), D: (28, "000 0 8")}
+        self.transfer = {A: (0, "206 5000000 4"), B: (0, "206 5000000 1"),
+                         C: (28, "206 100000 8"), D: (28, "000 0 8")}
         self.on_download = lambda: None
         self.on_ping = lambda: None
         self.out = io.StringIO()
@@ -126,6 +127,9 @@ class WiFiTests(unittest.TestCase):
         elif cmd[0] == "curl":
             self.assertIn("if!wlan0", cmd)
             self.assertIn("--noproxy", cmd)
+            self.assertEqual(cmd[cmd.index("--range") + 1], "0-4999999")
+            self.assertEqual(cmd[cmd.index("--max-filesize") + 1], "5000000")
+            self.urls.append(cmd[-1])
             self.downloads.append(self.active)
             code, out = self.transfer[self.active]
             self.on_download()
@@ -153,10 +157,30 @@ class WiFiTests(unittest.TestCase):
 
     def test_current_only(self):
         out = self.cli(answers=["c"])
+        self.assertIn("Direct download from mirrors.aliyun.com", out)
+        self.assertEqual(self.urls, [
+            "https://mirrors.aliyun.com/ubuntu/dists/noble/universe/binary-amd64/Packages.xz"])
         self.assertIn("10.00", out)
         self.assertIn("3.7", out)
         self.assertEqual(self.downloads, [A])
         self.assertFalse(self.joins)
+
+    def test_mirror_rejects_unexpected_page_or_short_range(self):
+        for response in ("200 65000 0.1", "206 40000 0.2"):
+            with self.subTest(response=response):
+                self.transfer[A] = (0, response)
+                with self.assertRaisesRegex(wp.Error, "No usable downloads"):
+                    self.cli("current")
+        self.assertEqual(self.urls, [wp.DEFAULT_URL, wp.DEFAULT_URL])
+        self.assertFalse(self.joins)
+
+    def test_custom_file_can_return_200_for_entire_comparison(self):
+        url = "https://example.org/test.bin?size=1000000"
+        self.transfer[A] = self.transfer[B] = (0, "200 1000000 1")
+        out = self.cli("test", "--top", "2", "--url", url)
+        self.assertIn("Direct download from example.org", out)
+        self.assertIn("8.00 Mbps", out)
+        self.assertEqual(self.urls, [url, url])
 
     def test_best_returns_to_fastest(self):
         out = self.cli("best")
@@ -313,12 +337,12 @@ class WiFiTests(unittest.TestCase):
         self.assertFalse(self.pin_changes)
 
     def test_menu_best_retests_first_ap_after_roam_and_ignores_mixed_speed(self):
-        self.transfer[A] = (0, "200 5000000 0.1")
+        self.transfer[A] = (0, "206 5000000 0.1")
 
         def roam_once():
             if len(self.downloads) == 1:
                 self.active = B
-                self.transfer[A] = (0, "200 5000000 4")
+                self.transfer[A] = (0, "206 5000000 4")
 
         self.on_download = roam_once
         out = self.cli(answers=["B"])
@@ -409,7 +433,7 @@ class WiFiTests(unittest.TestCase):
     def test_save_again_from_preferred_replaces_old_choice(self):
         self.cli("save")
         old = self.profile
-        self.transfer[A] = (0, "200 5000000 0.5")
+        self.transfer[A] = (0, "206 5000000 0.5")
         self.cli("save")
         self.assertEqual(self.active, A)
         self.assertNotIn(old, self.profiles)
@@ -419,7 +443,7 @@ class WiFiTests(unittest.TestCase):
     def test_retest_returns_to_preference_then_temporary_best_leaves_it_saved(self):
         self.cli("save")
         old = self.profile
-        self.transfer[A] = (0, "200 5000000 0.5")
+        self.transfer[A] = (0, "206 5000000 0.5")
         self.cli("test")
         self.assertEqual((self.profile, self.active), (old, B))
         self.cli("best")
@@ -431,7 +455,7 @@ class WiFiTests(unittest.TestCase):
     def test_first_round_speed_spike_loses_to_better_median(self):
         def slow_down_winner():
             if len(self.downloads) == 2:
-                self.transfer[B] = (0, "200 5000000 7")
+                self.transfer[B] = (0, "206 5000000 7")
         self.on_download = slow_down_winner
         out = self.cli("save", "--top", "2")
         self.assertEqual(self.downloads, [A, B, B, A, A, B])
@@ -457,9 +481,9 @@ class WiFiTests(unittest.TestCase):
             if cmd[0] == "curl":
                 speed, _ = samples[self.active].pop(0)
                 if speed < 5:
-                    self.transfer[self.active] = (28, f"200 {int(speed * 1_000_000)} 8")
+                    self.transfer[self.active] = (28, f"206 {int(speed * 1_000_000)} 8")
                 else:
-                    self.transfer[self.active] = (0, f"200 5000000 {40 / speed}")
+                    self.transfer[self.active] = (0, f"206 5000000 {40 / speed}")
             result = adapter(*cmd, timeout=timeout)
             if "list" in cmd and "wifi" in cmd:
                 result.stdout = "\n".join(
@@ -471,6 +495,7 @@ class WiFiTests(unittest.TestCase):
             out = self.cli(answers=["S"])
         self.assertEqual((self.rescans, self.attempts), (1, 1))
         self.assertEqual(self.downloads, [A, C, D, C, D, D, C])
+        self.assertEqual(self.urls, [wp.DEFAULT_URL] * 7)
         self.assertIn("1067.0", out)
         self.assertIn("4.84", out)
         self.assertEqual(self.active, C)
@@ -487,7 +512,7 @@ class WiFiTests(unittest.TestCase):
         self.assertEqual((self.profile, self.active), (BASE, A))
 
     def test_packet_loss_can_outweigh_a_small_speed_advantage(self):
-        self.transfer[B] = (0, "200 5000000 3.5")
+        self.transfer[B] = (0, "206 5000000 3.5")
 
         def lose_packets(iface, result):
             result.rtt = 5
@@ -516,13 +541,13 @@ class WiFiTests(unittest.TestCase):
         self.assertEqual(self.active, B)
 
     def test_failed_round_counts_against_finalist_but_third_is_still_measured(self):
-        self.transfer[B] = (0, "200 5000000 3.5")
+        self.transfer[B] = (0, "206 5000000 3.5")
 
         def drop_one():
             if len(self.downloads) == 2:
                 self.transfer[B] = (28, "000 0 6")
             elif len(self.downloads) == 3:
-                self.transfer[B] = (0, "200 5000000 3.5")
+                self.transfer[B] = (0, "206 5000000 3.5")
 
         self.on_download = drop_one
         out = self.cli("save", "--top", "2")
@@ -534,7 +559,7 @@ class WiFiTests(unittest.TestCase):
         self.cli("save")
         saved = self.profile
         self.downloads.clear()
-        self.transfer[D] = (0, "200 5000000 5")
+        self.transfer[D] = (0, "206 5000000 5")
 
         def cancel():
             if len(self.downloads) == 6:
